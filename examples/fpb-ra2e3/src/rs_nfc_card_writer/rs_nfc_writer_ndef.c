@@ -30,7 +30,6 @@
 
 /* Type 2 Tag raw write parameters (ISO 14443-3A). */
 #define T2T_WRITE_CMD     0xA2u   /* WRITE command opcode                  */
-#define T2T_READ_CMD      0x30u   /* READ command opcode (returns 16 bytes)*/
 #define T2T_PAGE_BYTES    4u      /* a T2T page/block is 4 bytes           */
 #define T2T_FIRST_BLOCK   4u      /* user data area starts at block 4      */
 #define T2T_NDEF_TLV_TAG  0x03u   /* NDEF Message TLV tag                  */
@@ -237,235 +236,44 @@ rs_status_t rs_nfc_writer_ndef_erase (ptxIoTRd_CardProtocol_t protocol)
 
 /***********************************************************************************************************************
  * Read-back verification (MRD §5.5 step 6)
+ *
+ * Re-reads the tag with the reader's own NDEF read (rs_ndef_read_card_info,
+ * the same code that produced the card result) and compares the message.
+ * An erase (ndef == NULL / ndef_len == 0) must read back an empty message.
  **********************************************************************************************************************/
-
-/* Read the NDEF message from a Type 4 Tag into buf; *len is in/out (capacity
- * in, message length out). */
-static rs_status_t read_t4t_message (uint8_t * buf, uint32_t * len)
-{
-    rs_status_t st = rs_nfc_ptx_ndef_open();
-
-    if (RS_OK != st)
-    {
-        return st;
-    }
-
-    struct ptxNDEF_T4TOP * t4t = rs_nfc_ptx_get_ndef_comp();
-
-    ptxStatus_t ptx_st = ptxNDEF_T4TOpCheckMessage(t4t);
-
-    if (ptxStatus_Success != ptx_st)
-    {
-        rs_nfc_ptx_ndef_close();
-
-        return RS_ERR_NOT_FOUND;
-    }
-
-    ptx_st = ptxNDEF_T4TOpReadMessage(t4t, buf, len);
-
-    rs_nfc_ptx_ndef_close();
-
-    return (ptxStatus_Success == ptx_st) ? RS_OK : RS_ERR_INTERNAL;
-}
-
-/* Read the NDEF message from a Type 5 Tag into buf; *len is in/out. */
-static rs_status_t read_t5t_message (uint8_t * buf, uint32_t * len)
-{
-    rs_status_t st = rs_nfc_ptx_ndef_t5t_open();
-
-    if (RS_OK != st)
-    {
-        return st;
-    }
-
-    struct ptxNDEF_T5TOP * t5t = rs_nfc_ptx_get_ndef_t5t_comp();
-
-    ptxStatus_t ptx_st = ptxNDEF_T5TOpCheckMessage(t5t);
-
-    if (ptxStatus_Success != ptx_st)
-    {
-        rs_nfc_ptx_ndef_t5t_close();
-
-        return RS_ERR_NOT_FOUND;
-    }
-
-    ptx_st = ptxNDEF_T5TOpReadMessage(t5t, buf, len);
-
-    rs_nfc_ptx_ndef_t5t_close();
-
-    return (ptxStatus_Success == ptx_st) ? RS_OK : RS_ERR_INTERNAL;
-}
-
-/* Read the NDEF message from a Type 3 Tag into buf; *len is in/out. */
-static rs_status_t read_t3t_message (uint8_t * buf, uint32_t * len)
-{
-    rs_status_t st = rs_nfc_ptx_ndef_t3t_open();
-
-    if (RS_OK != st)
-    {
-        return st;
-    }
-
-    struct ptxNDEF_T3TOP * t3t = rs_nfc_ptx_get_ndef_t3t_comp();
-
-    ptxStatus_t ptx_st = ptxNDEF_T3TOpCheckMessage(t3t);
-
-    if (ptxStatus_Success != ptx_st)
-    {
-        rs_nfc_ptx_ndef_t3t_close();
-
-        return RS_ERR_NOT_FOUND;
-    }
-
-    ptx_st = ptxNDEF_T3TOpReadMessage(t3t, buf, len);
-
-    rs_nfc_ptx_ndef_t3t_close();
-
-    return (ptxStatus_Success == ptx_st) ? RS_OK : RS_ERR_INTERNAL;
-}
-
-/* Read `need` raw bytes of the Type 2 Tag user area (from block 4) into buf,
- * using the 0x30 READ command (16 bytes / 4 pages per response). */
-static rs_status_t read_t2t_bytes (uint8_t * buf, uint16_t need)
-{
-    uint8_t  cmd[2];
-    uint8_t  rx[RX_BUF_SIZE];
-    uint16_t got   = 0u;
-    uint16_t block = T2T_FIRST_BLOCK;
-
-    while (got < need)
-    {
-        cmd[0] = T2T_READ_CMD;
-        cmd[1] = (uint8_t) block;
-
-        uint32_t    rx_len = RX_BUF_SIZE;
-        rs_status_t st     = rs_nfc_ptx_data_exchange(cmd, sizeof(cmd), rx, &rx_len);
-
-        if ((RS_OK != st) || (rx_len < 4u))
-        {
-            return RS_ERR_NOT_FOUND;
-        }
-
-        uint16_t take = (rx_len < 16u) ? (uint16_t) rx_len : 16u;
-
-        if ((uint16_t) (got + take) > need)
-        {
-            take = (uint16_t) (need - got);
-        }
-
-        (void) memcpy(&buf[got], rx, take);
-        got = (uint16_t) (got + take);
-
-        if ((uint16_t) block + T2T_PAGE_BYTES > 0xFFu)
-        {
-            break;
-        }
-
-        block = (uint16_t) (block + T2T_PAGE_BYTES);
-    }
-
-    return (got >= need) ? RS_OK : RS_ERR_NOT_FOUND;
-}
 
 rs_status_t rs_nfc_writer_ndef_verify (ptxIoTRd_CardProtocol_t protocol,
                                        const uint8_t         * ndef,
                                        uint16_t                ndef_len)
 {
+    /* Read-back result: static (~0.9 KB) so the deep write + verify call
+     * chain inside the reader's card event does not need it on the stack. */
+    static rs_nfc_card_result_t s_readback;
+
     uint16_t want = ((NULL != ndef) && (ndef_len > 0u)) ? ndef_len : 0u;
 
     switch (protocol)
     {
         case Prot_T2T:
-        {
-            /* Rebuild the exact TLV that was written (03 <len> msg FE) and
-             * compare it byte-for-byte against a read-back of the same pages. */
-            uint8_t  expect[2u + RS_NFC_WRITE_MAX_BYTES + 1u];
-            uint8_t  actual[sizeof(expect)];
-            uint16_t elen = 0u;
-
-            expect[elen++] = T2T_NDEF_TLV_TAG;
-            expect[elen++] = (uint8_t) want;
-
-            if (want > 0u)
-            {
-                (void) memcpy(&expect[elen], ndef, want);
-                elen = (uint16_t) (elen + want);
-            }
-
-            expect[elen++] = T2T_TERM_TLV_TAG;
-
-            rs_status_t st = read_t2t_bytes(actual, elen);
-
-            if (RS_OK != st)
-            {
-                return st;
-            }
-
-            return (0 == memcmp(expect, actual, elen)) ? RS_OK : RS_ERR_INTERNAL;
-        }
-
         case Prot_ISODEP:
-        {
-            uint8_t  actual[RS_NFC_WRITE_MAX_BYTES];
-            uint32_t alen = sizeof(actual);
-
-            rs_status_t st = read_t4t_message(actual, &alen);
-
-            if (RS_OK != st)
-            {
-                return st;
-            }
-
-            if ((uint16_t) alen != want)
-            {
-                return RS_ERR_INTERNAL;
-            }
-
-            return ((0u == want) || (0 == memcmp(actual, ndef, want))) ? RS_OK : RS_ERR_INTERNAL;
-        }
-
         case Prot_T5T:
-        {
-            uint8_t  actual[RS_NFC_WRITE_MAX_BYTES];
-            uint32_t alen = sizeof(actual);
-
-            rs_status_t st = read_t5t_message(actual, &alen);
-
-            if (RS_OK != st)
-            {
-                return st;
-            }
-
-            if ((uint16_t) alen != want)
-            {
-                return RS_ERR_INTERNAL;
-            }
-
-            return ((0u == want) || (0 == memcmp(actual, ndef, want))) ? RS_OK : RS_ERR_INTERNAL;
-        }
-
         case Prot_T3T:
-        {
-            uint8_t  actual[RS_NFC_WRITE_MAX_BYTES];
-            uint32_t alen = sizeof(actual);
-
-            rs_status_t st = read_t3t_message(actual, &alen);
-
-            if (RS_OK != st)
-            {
-                return st;
-            }
-
-            if ((uint16_t) alen != want)
-            {
-                return RS_ERR_INTERNAL;
-            }
-
-            return ((0u == want) || (0 == memcmp(actual, ndef, want))) ? RS_OK : RS_ERR_INTERNAL;
-        }
+            break;
 
         case Prot_Undefined:
         default:
             return RS_ERR_INVALID_CFG;
     }
+
+    (void) memset(&s_readback, 0, sizeof(s_readback));
+
+    if (RS_OK != rs_ndef_read_card_info(protocol, &s_readback, (uint32_t) RS_NFC_NDEF_MAX_BYTES))
+    {
+        return RS_ERR_NOT_FOUND;            /* tag could not be re-read */
+    }
+
+    uint16_t have = s_readback.ndef_present ? s_readback.ndef_len : 0u;
+
+    return ((have == want) && ((0u == want) || (0 == memcmp(s_readback.ndef_data, ndef, want))))
+           ? RS_OK : RS_ERR_INTERNAL;
 }
