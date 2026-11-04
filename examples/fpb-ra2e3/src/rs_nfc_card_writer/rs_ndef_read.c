@@ -1,12 +1,10 @@
 /**
  * rs_ndef_read.c
  *
- * NDEF message reading for NFC Forum Type 2 Tags (hand-rolled, small
- * footprint) and Type 3/Type 4/Type 5 Tags (via the PTX SDK's lean
- * ptxNDEF_T3TOP / ptxNDEF_T4TOP / ptxNDEF_T5TOP components). We use
- * the individual tag-type NDEF-OP components instead of the generic
- * ptxNDEF dispatcher (ptxNDEF.c) which unconditionally links all four
- * tag-type operation components (~13 KB flash).
+ * NDEF message reading for NFC Forum Type 2 Tags and MIFARE Classic
+ * (small-footprint readers over rs_nfc_ptx_data_exchange()) and Type 3 /
+ * Type 4 / Type 5 Tags (ptxNDEF_T3TOP / T4TOP / T5TOP components, which the
+ * writer also uses for writing).
  *
  * Also contains the module-internal NDEF message record parser
  * (rs_ndef_decode_message) which fills rs_nfc_card_result_t.decoded.
@@ -33,6 +31,64 @@
 static rs_status_t rs_ndef_decode_message(const uint8_t     * msg,
                                           uint32_t            len,
                                           rs_ndef_decoded_t * out);
+
+/***********************************************************************************************************************
+ * Helpers for TLV-area tags (Type 2, Type 5): incremental read + verdict
+ **********************************************************************************************************************/
+
+/* True when no more data is needed: the NDEF TLV is complete, a Terminator /
+ * non-TLV byte was found, or 16+ bytes were read that are all NULL TLVs
+ * (empty, formatted tag - do not scan the whole data area). */
+static bool tlv_area_done (const uint8_t * a, uint32_t got)
+{
+    uint32_t off;
+    uint32_t len;
+    uint8_t  r = rs_ndef_tlv_find(a, got, &off, &len);
+
+    if ((RS_NDEF_TLV_COMPLETE == r) || (RS_NDEF_TLV_NONE == r))
+    {
+        return true;
+    }
+
+    if ((RS_NDEF_TLV_MORE == r) && (got >= 16u))
+    {
+        uint32_t z = 0u;
+
+        while ((z < got) && (0u == a[z]))
+        {
+            z++;
+        }
+
+        return (z == got);
+    }
+
+    return false;
+}
+
+/* Final verdict on the TLV area collected in res->ndef_data[0..got):
+ * a declared message length above the cap is "too large" (never silently
+ * truncated), an NDEF TLV that is not complete is a read failure. */
+static rs_status_t tlv_area_result (rs_nfc_card_result_t * res, uint32_t got, uint32_t cap)
+{
+    uint32_t off = 0u;
+    uint32_t len = 0u;
+    uint8_t  r   = rs_ndef_tlv_find(res->ndef_data, got, &off, &len);
+
+    if ((RS_NDEF_TLV_COMPLETE == r) || (RS_NDEF_TLV_PARTIAL == r))
+    {
+        if (len > cap)
+        {
+            return RS_ERR_NDEF_TOO_LARGE;
+        }
+
+        if (RS_NDEF_TLV_PARTIAL == r)
+        {
+            return RS_ERR_READ_FAIL;     /* message runs past what could be read */
+        }
+    }
+
+    return rs_ndef_parse_tlv_area(res->ndef_data, got, res, cap);
+}
 
 /***********************************************************************************************************************
  * Type 4 Tag NDEF Read — via PTX SDK ptxNDEF_T4TOP component
@@ -248,14 +304,13 @@ static rs_status_t read_t3t_ndef (rs_nfc_card_result_t * res, uint32_t cap)
  **********************************************************************************************************************/
 static rs_status_t read_t2t_ndef (rs_nfc_card_result_t * res, uint32_t ndef_cap)
 {
-    uint8_t rx[RX_BUF_SIZE];
-    uint8_t cmd[2];
+    uint8_t  rx[24];                  /* READ answer: 16 data bytes + RF status byte */
+    uint8_t  cmd[2];
     uint32_t rx_len;
-    uint8_t  data_buf[TX_BUF_SIZE];   /* accumulate TLV area here */
 
     /* READ block 3 -> CC (response = blocks 3..6, 16 bytes) */
     cmd[0] = 0x30; cmd[1] = 0x03;
-    rx_len = RX_BUF_SIZE;
+    rx_len = sizeof(rx);
     rs_status_t st = rs_nfc_ptx_data_exchange(cmd, 2u, rx, &rx_len);
 
     if ((RS_OK != st) || (rx_len < 4u))
@@ -276,37 +331,29 @@ static rs_status_t read_t2t_ndef (rs_nfc_card_result_t * res, uint32_t ndef_cap)
     res->writeable      = (0x00u == wa_nibble);
     res->tag_type_name  = "NFC Forum Type 2 Tag (T2T)";
 
-    /* Read the data area (starting at block 4) */
-    uint32_t buf_cap = (data_area > (uint32_t) TX_BUF_SIZE)
-                       ? (uint32_t) TX_BUF_SIZE : data_area;
-
-    if (0u == buf_cap)
-    {
-        buf_cap = (uint32_t) TX_BUF_SIZE;
-    }
-
-    uint32_t got   = 0;
+    /* Read the data area (from block 4) straight into res->ndef_data, 16
+     * bytes per READ, only until the NDEF TLV is complete (or a Terminator /
+     * non-TLV byte / an empty area is found), the data area ends, or the
+     * RS_NFC_NDEF_MAX_BYTES buffer is full. */
+    uint32_t limit = ((0u != data_area) && (data_area < RS_NFC_NDEF_MAX_BYTES))
+                     ? data_area : (uint32_t) RS_NFC_NDEF_MAX_BYTES;
+    uint32_t got   = 0u;
     uint8_t  block = 4u;
 
-    while (got < buf_cap)
+    while ((got < limit) && !tlv_area_done(res->ndef_data, got))
     {
         cmd[0] = 0x30; cmd[1] = block;
-        rx_len = RX_BUF_SIZE;
+        rx_len = sizeof(rx);
         st = rs_nfc_ptx_data_exchange(cmd, 2u, rx, &rx_len);
 
-        if ((RS_OK != st) || (rx_len < 4u))
+        if ((RS_OK != st) || (rx_len < 16u))
         {
-            break;
+            break;                        /* judged below: incomplete -> read fail */
         }
 
-        uint32_t take = (rx_len < 16u) ? rx_len : 16u;
+        uint32_t take = ((got + 16u) > limit) ? (limit - got) : 16u;
 
-        if ((got + take) > buf_cap)
-        {
-            take = buf_cap - got;
-        }
-
-        (void)memcpy(&data_buf[got], rx, take);
+        (void)memcpy(&res->ndef_data[got], rx, take);
         got += take;
 
         if ((uint32_t) block + 4u > 0xFFu)
@@ -317,21 +364,28 @@ static rs_status_t read_t2t_ndef (rs_nfc_card_result_t * res, uint32_t ndef_cap)
         block = (uint8_t) (block + 4u);
     }
 
-    /* Walk TLV area, locate NDEF Message TLV (tag 0x03) */
-    uint32_t p = 0;
+    return tlv_area_result(res, got, ndef_cap);
+}
+
+/***********************************************************************************************************************
+ * TLV area walker (shared by T2T and MIFARE Classic)
+ **********************************************************************************************************************/
+uint8_t rs_ndef_tlv_find (const uint8_t * a, uint32_t got, uint32_t * off, uint32_t * len)
+{
+    uint32_t p = 0u;
 
     while (p < got)
     {
-        uint8_t t = data_buf[p++];
+        uint8_t t = a[p++];
 
         if (0x00u == t)
         {
-            continue;     /* NULL TLV       */
+            continue;                       /* NULL TLV */
         }
 
-        if (0xFEu == t)
+        if ((0xFEu == t) || ((t > 0x03u) && (0xFDu != t)))
         {
-            break;        /* Terminator TLV */
+            return RS_NDEF_TLV_NONE;        /* Terminator, or not a TLV area */
         }
 
         if (p >= got)
@@ -339,52 +393,68 @@ static rs_status_t read_t2t_ndef (rs_nfc_card_result_t * res, uint32_t ndef_cap)
             break;
         }
 
-        uint32_t l = data_buf[p++];
+        uint32_t l = a[p++];
 
-        if (0xFFu == l)  /* 3-byte length form */
+        if (0xFFu == l)                     /* 3-byte length form */
         {
             if ((p + 2u) > got)
             {
                 break;
             }
 
-            l = ((uint32_t) data_buf[p] << 8) | data_buf[p + 1u];
+            l = ((uint32_t) a[p] << 8) | a[p + 1u];
             p += 2u;
         }
 
-        if (0x03u == t)  /* NDEF Message TLV */
+        if (0x03u == t)                     /* NDEF Message TLV */
         {
-            if ((p + l) > got)
-            {
-                l = got - p;
-            }
+            *off = p;
+            *len = l;
 
-            /* An NDEF message larger than the caller's cap is an error, not
-             * a silent truncation: the application would otherwise parse a
-             * half message and never know (spec 3.4.2 F-03 / 3.2.2 T-19). */
-            if (l > ndef_cap)
-            {
-                res->ndef_present = false;
-                res->ndef_len     = 0;
-
-                return RS_ERR_NDEF_TOO_LARGE;
-            }
-
-            (void)memcpy(res->ndef_data, &data_buf[p], l);
-            res->ndef_len     = (uint16_t) l;
-            res->ndef_present = (l > 0u);
-
-            return RS_OK;
+            return ((p + l) <= got) ? RS_NDEF_TLV_COMPLETE : RS_NDEF_TLV_PARTIAL;
         }
 
-        p += l;  /* skip Lock/Memory/other TLVs */
+        p += l;                             /* skip Lock / Memory / Proprietary TLVs */
     }
 
-    /* No NDEF TLV found: the tag is not NDEF-bearing (spec 3.2.2 T-18). */
+    return RS_NDEF_TLV_MORE;
+}
+
+rs_status_t rs_ndef_parse_tlv_area (const uint8_t        * data_buf,
+                                    uint32_t               got,
+                                    rs_nfc_card_result_t * res,
+                                    uint32_t               ndef_cap)
+{
+    uint32_t p = 0u;
+    uint32_t l = 0u;
+    uint8_t  r = rs_ndef_tlv_find(data_buf, got, &p, &l);
+
     res->ndef_present = false;
     res->ndef_len     = 0;
 
-    return RS_ERR_NDEF_UNSUPPORTED;
+    if ((RS_NDEF_TLV_COMPLETE != r) && (RS_NDEF_TLV_PARTIAL != r))
+    {
+        return RS_ERR_NDEF_UNSUPPORTED;     /* no NDEF TLV: not NDEF-bearing (T-18) */
+    }
+
+    if (RS_NDEF_TLV_PARTIAL == r)
+    {
+        l = got - p;                        /* message runs past the area read */
+    }
+
+    /* An NDEF message larger than the caller's cap is an error, not a silent
+     * truncation: the application would otherwise parse a half message and
+     * never know (spec 3.4.2 F-03 / 3.2.2 T-19). */
+    if (l > ndef_cap)
+    {
+        return RS_ERR_NDEF_TOO_LARGE;
+    }
+
+    (void)memmove(res->ndef_data, &data_buf[p], l);   /* may alias */
+    res->ndef_len     = (uint16_t) l;
+    res->ndef_present = (l > 0u);
+
+    return RS_OK;
 }
 
 /***********************************************************************************************************************
@@ -419,7 +489,14 @@ rs_status_t rs_ndef_read_card_info (ptxIoTRd_CardProtocol_t protocol,
     switch (protocol)
     {
         case Prot_ISODEP: st = read_t4t_ndef(result, cap); break;
-        case Prot_T2T:    st = read_t2t_ndef(result, cap); break;
+        case Prot_T2T:
+#if RS_NFC_MFC_ENABLE
+            st = rs_nfc_ptx_is_mfc() ? rs_mfc_read_ndef(result, cap)
+                                     : read_t2t_ndef(result, cap);
+#else
+            st = read_t2t_ndef(result, cap);
+#endif
+            break;
         case Prot_T5T:    st = read_t5t_ndef(result, cap); break;
         case Prot_T3T:    st = read_t3t_ndef(result, cap); break;
 

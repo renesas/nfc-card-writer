@@ -151,6 +151,7 @@ typedef enum e_rs_nfc_card_type {
     RS_NFC_CARD_TYPE_NFC_TAG_TYPE_4A,
     RS_NFC_CARD_TYPE_NFC_TAG_TYPE_4B,
     RS_NFC_CARD_TYPE_NFC_TAG_TYPE_5,
+    RS_NFC_CARD_TYPE_MIFARE_CLASSIC,   /* ISO14443-3A + Crypto1 (SAK 0x08/0x18/0x09...) */
 } rs_nfc_card_type_t;
 
 
@@ -189,6 +190,8 @@ typedef struct st_rs_nfc_raw_exchange {
     ptxIoTRd_CardProtocol_t  protocol;     /* active RF protocol */
     uint8_t uid[RS_NFC_UID_MAX_BYTES];
     uint8_t uid_len;
+    uint8_t sak;                           /* Type-A SEL_RES (0 if not Type A) */
+    uint8_t atqa[2];                       /* Type-A SENS_RES as received      */
     bool ndef_present;
     uint8_t ndef_data[RS_NFC_NDEF_MAX_BYTES];
     uint16_t ndef_len;

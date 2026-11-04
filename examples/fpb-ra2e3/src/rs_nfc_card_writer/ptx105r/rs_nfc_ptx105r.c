@@ -39,6 +39,7 @@
 #include "ptxPLAT_SPI.h"
 #include "ptxPLAT_TIMER.h"
 #include "ptxPERIPH_APPTIMER.h"
+#include "ptxNSC.h"
 
 /***********************************************************************************************************************
  * Module-local constants
@@ -100,6 +101,21 @@ static void ptx105r_irq_wake_cb (external_irq_callback_args_t * p_args)
  * Internal helpers
  **********************************************************************************************************************/
 
+/* MIFARE Classic family: SAK bit 3 (or bit 4 for Plus SL2) set and neither
+ * ISO-DEP (0x20) nor NFC-DEP (0x40) advertised. 0x08=1K, 0x18=4K, 0x09=Mini,
+ * 0x88=1K (Infineon), 0x10/0x11=Plus SL2. NTAG/Ultralight report SAK 0x00. */
+static bool is_mfc_card (const ptxIoTRd_CardParams_t * card)
+{
+    if ((NULL == card) || (Tech_TypeA != card->TechType))
+    {
+        return false;
+    }
+
+    uint8_t sak = card->TechParams.CardAParams.SEL_RES;
+
+    return (0u != (sak & 0x18u)) && (0u == (sak & 0x60u));
+}
+
 static rs_nfc_card_type_t map_card_type (ptxIoTRd_CardParams_t * card,
                                          ptxIoTRd_CardProtocol_t prot)
 {
@@ -111,6 +127,11 @@ static rs_nfc_card_type_t map_card_type (ptxIoTRd_CardParams_t * card,
     switch (card->TechType)
     {
         case Tech_TypeA:
+            if (is_mfc_card(card))
+            {
+                return RS_NFC_CARD_TYPE_MIFARE_CLASSIC;
+            }
+
             switch (prot)
             {
                 case Prot_T2T:    return RS_NFC_CARD_TYPE_NFC_TAG_TYPE_2;
@@ -541,8 +562,115 @@ rs_status_t rs_nfc_ptx_data_exchange(const uint8_t *tx, uint32_t tx_len,
     return (ptxStatus_Success == st) ? RS_OK : RS_ERR_INTERNAL;
 }
 
+/***********************************************************************************************************************
+ * MIFARE Classic helpers (raw bit-exchange mode, used by rs_mfc_read.c)
+ **********************************************************************************************************************/
+/* The SDK's CLT mode programs FWT = ~95 ms. A MIFARE Classic answers within
+ * ~1 ms, and stays silent on a wrong key, so a long FWT only makes failures
+ * slow. Reprogram FWT to ~10 ms (1060 x 128/fc = 0x000424) and keep the host
+ * timeout clearly above it, so the chip's own RF-timeout event is always
+ * consumed by the exchange that caused it (never by the next one). */
+#define PTX105R_MFC_FWT_0     (0x00U)
+#define PTX105R_MFC_FWT_1     (0x04U)
+#define PTX105R_MFC_FWT_2     (0x24U)
+/* Host timeout MUST exceed the SDK's own CLT FWT (~95 ms) even if the FWT
+ * override above is not applied by the chip: a host timeout that expires
+ * first leaves the chip's late RF-timeout event pending, and it then lands
+ * in the next deactivation/activation and wedges the reader. */
+#define PTX105R_TIMEOUT_MFC   (150U)
+
+/* True while the chip runs with HW parity/CRC disabled (CLT mode) */
+static bool g_clt_active = false;
+
+uint8_t rs_nfc_ptx_get_sak(void)
+{
+    if ((NULL == g_active_reg) || (NULL == g_active_reg->ActiveCard) ||
+        (Tech_TypeA != g_active_reg->ActiveCard->TechType))
+    {
+        return 0u;
+    }
+
+    return g_active_reg->ActiveCard->TechParams.CardAParams.SEL_RES;
+}
+
+void rs_nfc_ptx_get_atqa(uint8_t atqa[2])
+{
+    atqa[0] = 0u;
+    atqa[1] = 0u;
+
+    if ((NULL != g_active_reg) && (NULL != g_active_reg->ActiveCard) &&
+        (Tech_TypeA == g_active_reg->ActiveCard->TechType))
+    {
+        atqa[0] = g_active_reg->ActiveCard->TechParams.CardAParams.SENS_RES[0];
+        atqa[1] = g_active_reg->ActiveCard->TechParams.CardAParams.SENS_RES[1];
+    }
+}
+
+bool rs_nfc_ptx_is_mfc(void)
+{
+    return (NULL != g_active_reg) && is_mfc_card(g_active_reg->ActiveCard);
+}
+
+rs_status_t rs_nfc_ptx_bits_mode(bool enable)
+{
+    ptxIoTRd_t *iot_rd = g_nfc_reader_ptx0_cfg.iot_reader_context;
+    ptxStatus_t st     = ptxIoTRd_Bits_Exchange_Mode(iot_rd, enable ? 1u : 0u);
+
+    if (enable && (ptxStatus_Success == st))
+    {
+        g_clt_active = true;
+
+        ptxNSC_RfPar_t fwt;
+        fwt.ParmId          = RfParameter_Fwt;
+        fwt.Parm.Fwt.Fwt[0] = PTX105R_MFC_FWT_0;
+        fwt.Parm.Fwt.Fwt[1] = PTX105R_MFC_FWT_1;
+        fwt.Parm.Fwt.Fwt[2] = PTX105R_MFC_FWT_2;
+        st = ptxNSC_RfSetParams(iot_rd->Nsc, &fwt, 1u);
+    }
+    else if (!enable && (ptxStatus_Success == st))
+    {
+        g_clt_active = false;
+    }
+    else
+    {
+        /* keep g_clt_active as is: deactivate() retries the disable */
+    }
+
+    return (ptxStatus_Success == st) ? RS_OK : RS_ERR_INTERNAL;
+}
+
+rs_status_t rs_nfc_ptx_bits_exchange(const uint8_t *tx, const uint8_t *tx_par, uint32_t tx_len,
+                                     uint8_t *rx, uint8_t *rx_par, uint32_t *rx_len, uint32_t *rx_bits)
+{
+    if ((NULL == tx) || (NULL == tx_par) || (NULL == rx) || (NULL == rx_par) ||
+        (NULL == rx_len) || (NULL == rx_bits))
+    {
+        return RS_ERR_INVALID_CFG;
+    }
+
+    size_t rl   = (size_t) *rx_len;
+    size_t bits = 0u;
+
+    ptxStatus_t st = ptxIoTRd_Bits_Exchange(g_nfc_reader_ptx0_cfg.iot_reader_context,
+                                            (uint8_t *)(uintptr_t)tx, (uint8_t *)(uintptr_t)tx_par,
+                                            (size_t) tx_len, rx, rx_par, &rl, &bits,
+                                            PTX105R_TIMEOUT_MFC);
+
+    *rx_len  = (ptxStatus_Success == st) ? (uint32_t) rl : 0u;
+    *rx_bits = (uint32_t) bits;
+
+    return (ptxStatus_Success == st) ? RS_OK : RS_ERR_INTERNAL;
+}
+
 rs_status_t rs_nfc_ptx_deactivate(void)
 {
+    /* Never restart discovery with HW parity/CRC still disabled */
+    if (g_clt_active)
+    {
+        (void)rs_nfc_ptx_bits_mode(false);
+        g_clt_active = false;
+    }
+
     ptxStatus_t st = ptxIoTRd_Reader_Deactivation(g_nfc_reader_ptx0_cfg.iot_reader_context,
                                                   PTX_IOTRD_RF_DEACTIVATION_TYPE_DISCOVER);
     return (ptxStatus_Success == st) ? RS_OK : RS_ERR_INTERNAL;

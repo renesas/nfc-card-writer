@@ -78,8 +78,9 @@ extern "C" {
  * read. Call them from the reader's on_card_event callback, while the tag is
  * still activated; the target tag type is taken from card->protocol.
  *
- * Supported tag types: Type 2 (T2T), Type 3 (T3T/FeliCa), Type 4 (ISO-DEP/T4T)
- * and Type 5 (T5T).
+ * Supported tag types: Type 2 (T2T), Type 3 (T3T/FeliCa), Type 4 (ISO-DEP/T4T),
+ * Type 5 (T5T) and MIFARE Classic 1K/4K/Mini (POC: data blocks only, keys and
+ * access bits are never changed; a blank card gets a MAD in blocks 1-2).
  **********************************************************************************************************************/
 
 /**
